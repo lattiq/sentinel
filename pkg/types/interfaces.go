@@ -3,6 +3,8 @@ package types
 import (
 	"context"
 	"time"
+
+	cloudevents "github.com/cloudevents/sdk-go/v2"
 )
 
 // Collector defines the interface for data collectors
@@ -16,32 +18,30 @@ type Collector interface {
 	// Stop gracefully stops the collector
 	Stop(ctx context.Context) error
 
-	// Collect performs a single collection cycle
-	Collect(ctx context.Context) ([]Event, error)
+	// Collect performs a single collection cycle and returns audit event data
+	Collect(ctx context.Context) ([]AuditEventData, error)
 
 	// Health returns the current health status
 	Health() CollectorHealth
 
-	// Subscribe returns a channel for real-time events
-	Subscribe() <-chan Event
+	// Subscribe returns a channel for real-time audit event data
+	Subscribe() <-chan AuditEventData
 }
 
 // Processor defines the interface for event processing
 type Processor interface {
-	// Process processes a batch of events
-	Process(ctx context.Context, events []Event) ([]MonitoringMessage, error)
+	// ProcessEvents converts audit event data to CloudEvents
+	ProcessEvents(ctx context.Context, events []AuditEventData) ([]cloudevents.Event, error)
 
-	// Validate validates a monitoring message
-	Validate(message MonitoringMessage) error
+	// Validate validates a CloudEvent
+	Validate(ctx context.Context, event cloudevents.Event) error
 }
 
 // Transmitter defines the interface for data transmission
 type Transmitter interface {
-	// Send transmits a single monitoring message
-	Send(ctx context.Context, message MonitoringMessage) error
-
-	// SendBatch transmits a batch of monitoring messages
-	SendBatch(ctx context.Context, messages []MonitoringMessage) error
+	// SendBatch transmits a batch of CloudEvents
+	// Returns a batch ID for logging/tracking purposes
+	SendBatch(ctx context.Context, events []cloudevents.Event) (string, error)
 
 	// Health returns the current health status
 	Health() TransmitterHealth

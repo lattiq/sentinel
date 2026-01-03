@@ -35,8 +35,8 @@ type Collector struct {
 	startTime time.Time
 
 	// Event distribution
-	eventsChan  chan sentinelTypes.Event
-	subscribers []chan sentinelTypes.Event
+	eventsChan  chan sentinelTypes.AuditEventData
+	subscribers []chan sentinelTypes.AuditEventData
 
 	// Health metrics
 	health          sentinelTypes.CollectorHealth
@@ -72,8 +72,8 @@ func New(cfg *config.QueryLogsConfig, awsManager *awsClient.ClientManager, featu
 		parser:          logParser,
 		patternDetector: patternDetector,
 		logger:          logger,
-		eventsChan:      make(chan sentinelTypes.Event, 1000),
-		subscribers:     make([]chan sentinelTypes.Event, 0),
+		eventsChan:      make(chan sentinelTypes.AuditEventData, 1000),
+		subscribers:     make([]chan sentinelTypes.AuditEventData, 0),
 		health: sentinelTypes.CollectorHealth{
 			Status:      string(sentinelTypes.HealthStatusStopped),
 			Performance: sentinelTypes.PerformanceStats{},
@@ -113,8 +113,8 @@ func NewWithConfig(fullConfig *config.Config, awsManager *awsClient.ClientManage
 		parser:          logParser,
 		patternDetector: patternDetector,
 		logger:          logger,
-		eventsChan:      make(chan sentinelTypes.Event, 1000),
-		subscribers:     make([]chan sentinelTypes.Event, 0),
+		eventsChan:      make(chan sentinelTypes.AuditEventData, 1000),
+		subscribers:     make([]chan sentinelTypes.AuditEventData, 0),
 		health: sentinelTypes.CollectorHealth{
 			Status:      string(sentinelTypes.HealthStatusStopped),
 			Performance: sentinelTypes.PerformanceStats{},
@@ -183,7 +183,7 @@ func (c *Collector) Stop(ctx context.Context) error {
 }
 
 // Collect performs a single collection cycle (for manual triggering)
-func (c *Collector) Collect(ctx context.Context) ([]sentinelTypes.Event, error) {
+func (c *Collector) Collect(ctx context.Context) ([]sentinelTypes.AuditEventData, error) {
 	if !c.config.Enabled {
 		return nil, nil
 	}
@@ -239,11 +239,11 @@ func (c *Collector) Health() sentinelTypes.CollectorHealth {
 }
 
 // Subscribe returns a channel for real-time events
-func (c *Collector) Subscribe() <-chan sentinelTypes.Event {
+func (c *Collector) Subscribe() <-chan sentinelTypes.AuditEventData {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	eventChan := make(chan sentinelTypes.Event, 100)
+	eventChan := make(chan sentinelTypes.AuditEventData, 100)
 	c.subscribers = append(c.subscribers, eventChan)
 	return eventChan
 }
@@ -351,7 +351,7 @@ func (c *Collector) distributeEvents(ctx context.Context) {
 }
 
 // fetchLogEvents retrieves log events from CloudWatch Logs
-func (c *Collector) fetchLogEvents(ctx context.Context) ([]sentinelTypes.Event, error) {
+func (c *Collector) fetchLogEvents(ctx context.Context) ([]sentinelTypes.AuditEventData, error) {
 	client := c.awsManager.CloudWatchLogs()
 
 	// Prepare input for filtering log events
@@ -405,8 +405,8 @@ func (c *Collector) fetchLogEvents(ctx context.Context) ([]sentinelTypes.Event, 
 		c.lastToken = *output.NextToken
 	}
 
-	// Convert CloudWatch events to our event format
-	events := make([]sentinelTypes.Event, 0, len(output.Events))
+	// Convert CloudWatch events to audit event data format
+	events := make([]sentinelTypes.AuditEventData, 0, len(output.Events))
 	for _, logEvent := range output.Events {
 		event, err := c.convertLogEvent(logEvent)
 		if err != nil {
@@ -414,15 +414,15 @@ func (c *Collector) fetchLogEvents(ctx context.Context) ([]sentinelTypes.Event, 
 			continue
 		}
 		if event != nil {
-			events = append(events, *event)
+			events = append(events, event)
 		}
 	}
 
 	return events, nil
 }
 
-// convertLogEvent converts a CloudWatch log event to our internal event format
-func (c *Collector) convertLogEvent(logEvent types.FilteredLogEvent) (*sentinelTypes.Event, error) {
+// convertLogEvent converts a CloudWatch log event to AuditEventData
+func (c *Collector) convertLogEvent(logEvent types.FilteredLogEvent) (sentinelTypes.AuditEventData, error) {
 	if logEvent.Message == nil {
 		return nil, nil
 	}
@@ -467,24 +467,8 @@ func (c *Collector) convertLogEvent(logEvent types.FilteredLogEvent) (*sentinelT
 		}).Warn("High-risk database activity detected")
 	}
 
-	// Create basic event structure
-	event := &sentinelTypes.Event{
-		ID:        fmt.Sprintf("log-%s", *logEvent.EventId),
-		Type:      sentinelTypes.EventTypeQueryLog,
-		Timestamp: time.UnixMilli(*logEvent.Timestamp),
-		Source:    "cloudwatch_logs",
-		Data: map[string]interface{}{
-			"raw_message":      *logEvent.Message,
-			"log_stream":       *logEvent.LogStreamName,
-			"ingestion_time":   *logEvent.IngestionTime,
-			"parsed_event":     parsedEvent,
-			"analysis":         analysis,
-			"pattern_analysis": patternAnalysis,
-			"total_risk_score": totalRiskScore,
-		},
-	}
-
-	return event, nil
+	// Return the QueryLogEvent directly (it implements AuditEventData)
+	return parsedEvent, nil
 }
 
 // isRunning safely checks if the collector is running

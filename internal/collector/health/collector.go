@@ -32,8 +32,8 @@ type Collector struct {
 	startTime time.Time
 
 	// Event distribution
-	eventsChan  chan sentinelTypes.Event
-	subscribers []chan sentinelTypes.Event
+	eventsChan  chan sentinelTypes.AuditEventData
+	subscribers []chan sentinelTypes.AuditEventData
 
 	// Health metrics
 	health          sentinelTypes.CollectorHealth
@@ -60,8 +60,8 @@ func NewCollector(cfg *config.Config, awsManager *awsClient.ClientManager) (*Col
 		config:           cfg,
 		awsManager:       awsManager,
 		logger:           logger,
-		eventsChan:       make(chan sentinelTypes.Event, 1000),
-		subscribers:      make([]chan sentinelTypes.Event, 0),
+		eventsChan:       make(chan sentinelTypes.AuditEventData, 1000),
+		subscribers:      make([]chan sentinelTypes.AuditEventData, 0),
 		lastHealthStates: make(map[string]string),
 		health: sentinelTypes.CollectorHealth{
 			Status:      string(sentinelTypes.HealthStatusStopped),
@@ -127,7 +127,7 @@ func (c *Collector) Stop(ctx context.Context) error {
 }
 
 // Collect performs a single collection cycle (for manual triggering)
-func (c *Collector) Collect(ctx context.Context) ([]sentinelTypes.Event, error) {
+func (c *Collector) Collect(ctx context.Context) ([]sentinelTypes.AuditEventData, error) {
 	if !c.config.Health.Enabled {
 		return nil, nil
 	}
@@ -182,11 +182,11 @@ func (c *Collector) Health() sentinelTypes.CollectorHealth {
 }
 
 // Subscribe returns a channel for real-time events
-func (c *Collector) Subscribe() <-chan sentinelTypes.Event {
+func (c *Collector) Subscribe() <-chan sentinelTypes.AuditEventData {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	eventChan := make(chan sentinelTypes.Event, 100)
+	eventChan := make(chan sentinelTypes.AuditEventData, 100)
 	c.subscribers = append(c.subscribers, eventChan)
 	return eventChan
 }
@@ -276,8 +276,8 @@ func (c *Collector) distributeEvents(ctx context.Context) {
 }
 
 // fetchHealthEvents retrieves and processes health events
-func (c *Collector) fetchHealthEvents(ctx context.Context) ([]sentinelTypes.Event, error) {
-	var events []sentinelTypes.Event
+func (c *Collector) fetchHealthEvents(ctx context.Context) ([]sentinelTypes.AuditEventData, error) {
+	var events []sentinelTypes.AuditEventData
 
 	// Check health of all registered components
 	for _, checker := range c.checkers {
@@ -285,8 +285,7 @@ func (c *Collector) fetchHealthEvents(ctx context.Context) ([]sentinelTypes.Even
 		if healthEvent != nil {
 			// Check if status changed
 			if c.hasStatusChanged(healthEvent.ComponentName, healthEvent.Status) {
-				event := c.createHealthEvent(healthEvent)
-				events = append(events, event)
+				events = append(events, healthEvent)
 			}
 		}
 	}
@@ -307,18 +306,9 @@ func (c *Collector) hasStatusChanged(componentName, currentStatus string) bool {
 }
 
 // createHealthEvent creates a health event
-func (c *Collector) createHealthEvent(healthEvent *sentinelTypes.HealthEvent) sentinelTypes.Event {
-	now := time.Now()
-
-	event := sentinelTypes.Event{
-		ID:        c.generateEventID(healthEvent.ComponentName, now),
-		Timestamp: now,
-		Type:      sentinelTypes.EventTypeHealth,
-		Source:    "health_collector",
-		Health:    healthEvent,
-	}
-
-	return event
+func (c *Collector) createHealthEvent(healthEvent *sentinelTypes.HealthEvent) sentinelTypes.AuditEventData {
+	// Return HealthEvent directly (implements AuditEventData)
+	return healthEvent
 }
 
 // initializeHealthCheckers initializes health checkers for enabled components

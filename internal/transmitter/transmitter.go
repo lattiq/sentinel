@@ -12,7 +12,9 @@ import (
 	"sync"
 	"time"
 
+	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/go-resty/resty/v2"
+	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 
 	"github.com/lattiq/sentinel/internal/config"
@@ -101,66 +103,65 @@ func NewHTTPTransmitter(config *config.WatchtowerConfig) (*HTTPTransmitter, erro
 	return transmitter, nil
 }
 
-// Send transmits a batch of monitoring messages
-func (t *HTTPTransmitter) Send(ctx context.Context, messages []types.MonitoringMessage) error {
-	if len(messages) == 0 {
-		return nil
+// SendBatch transmits a batch of CloudEvents (implements Transmitter interface)
+func (t *HTTPTransmitter) SendBatch(ctx context.Context, events []cloudevents.Event) (string, error) {
+	if len(events) == 0 {
+		return "", nil
 	}
 
-	t.logger.WithField("message_count", len(messages)).Debug("Sending messages")
+	// Generate batch ID for tracking
+	batchID := uuid.New().String()
+
+	t.logger.WithFields(logrus.Fields{
+		"batch_id":    batchID,
+		"event_count": len(events),
+		"client_id":   t.config.ClientID,
+	}).Debug("Sending CloudEvent batch")
+
 	startTime := time.Now()
 
 	// Record request attempt
 	t.recordRequest()
 
-	// Create batch payload
-	batchPayload := types.BatchPayload{
-		ClientID:  messages[0].ClientID, // All messages should have same client ID
-		Timestamp: time.Now().Unix(),
-		BatchSize: len(messages),
-		Messages:  messages,
-		Metadata: map[string]interface{}{
-			"transmission_time": time.Now().Unix(),
-			"batch_count":       len(messages),
-		},
-	}
-
-	// Serialize payload
-	payload, err := json.Marshal(batchPayload)
+	// Serialize payload as standard CloudEvents batch format (just the events array)
+	// Per CloudEvents spec: application/cloudevents-batch+json must be a JSON array
+	payload, err := json.Marshal(events)
 	if err != nil {
 		t.recordFailure()
-		return fmt.Errorf("failed to marshal batch payload: %w", err)
+		return "", fmt.Errorf("failed to marshal CloudEvent batch: %w", err)
 	}
 
-	// Send request with uncompressed payload for HMAC signature calculation
-	// Compression will be handled by resty if Content-Encoding header is set
-	err = t.sendRequest(ctx, payload)
+	// Send request
+	err = t.sendRequest(ctx, payload, batchID)
 
 	responseTime := time.Since(startTime)
 
 	// Record success or failure
 	if err != nil {
 		t.recordFailure()
-		t.logger.WithError(err).Error("Failed to send messages")
-		return fmt.Errorf("failed to send request: %w", err)
+		t.logger.WithError(err).WithFields(logrus.Fields{
+			"batch_id": batchID,
+		}).Error("Failed to send CloudEvent batch")
+		return batchID, fmt.Errorf("failed to send CloudEvent batch: %w", err)
 	}
 
 	t.recordSuccess(responseTime)
 	t.logger.WithFields(logrus.Fields{
-		"message_count": len(messages),
+		"batch_id":      batchID,
+		"event_count":   len(events),
 		"response_time": responseTime,
-	}).Debug("Successfully sent messages")
+	}).Debug("Successfully sent CloudEvent batch")
 
-	return nil
+	return batchID, nil
 }
 
 // sendRequest sends a single HTTP request using resty
-func (t *HTTPTransmitter) sendRequest(ctx context.Context, payload []byte) error {
+func (t *HTTPTransmitter) sendRequest(ctx context.Context, payload []byte, batchID string) error {
 	// Generate HMAC signature on the uncompressed payload
 	timestamp := time.Now().Unix()
 
-	// Use the correct path from the endpoint URL
-	apiPath := "/watchtower/v1/events/batch"
+	// Use CloudEvents batch endpoint (matches Watchtower backend)
+	apiPath := "/watchtower/v1/audit/events/batch"
 	if t.config.Endpoint != "" {
 		relativePathFromEndpoint, err := extractPath(t.config.Endpoint)
 		if err != nil {
@@ -174,6 +175,15 @@ func (t *HTTPTransmitter) sendRequest(ctx context.Context, payload []byte) error
 		return fmt.Errorf("failed to generate HMAC signature: %w", err)
 	}
 
+	// Debug logging for HMAC troubleshooting
+	t.logger.WithFields(logrus.Fields{
+		"method":       "POST",
+		"path":         apiPath,
+		"payload_size": len(payload),
+		"timestamp":    timestamp,
+		"signature":    signature[:20] + "...", // First 20 chars for debugging
+	}).Debug("HMAC signature generated")
+
 	// Compress payload after signature calculation if configured
 	requestPayload := payload
 	if t.config.Compression {
@@ -184,13 +194,16 @@ func (t *HTTPTransmitter) sendRequest(ctx context.Context, payload []byte) error
 		requestPayload = compressedPayload
 	}
 
-	// Prepare request
+	// Prepare request with CloudEvents standard headers
+	// Only X-Client-ID is custom (required by Watchtower for routing/auth)
+	// All other metadata is in the CloudEvent extensions
 	request := t.client.R().
 		SetContext(ctx).
-		SetHeader("Content-Type", "application/json").
+		SetHeader("Content-Type", "application/cloudevents-batch+json"). // Standard CloudEvents batch content type
 		SetHeader("User-Agent", fmt.Sprintf("lattiq-sentinel/%s", version.Version())).
 		SetHeader(t.config.HMAC.HeaderName, signature).
 		SetHeader(t.config.HMAC.TimestampHeader, strconv.FormatInt(timestamp, 10)).
+		SetHeader("X-Client-ID", t.config.ClientID). // Required by Watchtower
 		SetBody(requestPayload)
 
 	// Set compression header if payload was compressed
@@ -198,10 +211,12 @@ func (t *HTTPTransmitter) sendRequest(ctx context.Context, payload []byte) error
 		request.SetHeader("Content-Encoding", "gzip")
 	}
 
-	// Add client ID header
-	if t.config.ClientID != "" {
-		request.SetHeader("X-Client-ID", t.config.ClientID)
-	}
+	t.logger.WithFields(logrus.Fields{
+		"batch_id":   batchID,
+		"client_id":  t.config.ClientID,
+		"endpoint":   t.config.Endpoint + apiPath,
+		"compressed": t.config.Compression,
+	}).Debug("Sending HTTP request")
 
 	// Send request
 	resp, err := request.Post(t.config.Endpoint + apiPath)
@@ -217,7 +232,7 @@ func (t *HTTPTransmitter) sendRequest(ctx context.Context, payload []byte) error
 		}
 	}
 
-	t.logger.WithField("status_code", resp.StatusCode()).Debug("Request successful")
+	t.logger.WithField("status_code", resp.StatusCode()).Debug("CloudEvents batch sent successfully")
 	return nil
 }
 
@@ -271,6 +286,41 @@ func (t *HTTPTransmitter) recordRetry() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.retriedRequests++
+}
+
+// Health returns the transmitter health status (implements Transmitter interface)
+func (t *HTTPTransmitter) Health() types.TransmitterHealth {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	// Determine status based on recent activity and error rate
+	status := "healthy"
+	if t.totalRequests > 0 {
+		failureRate := float64(t.failedSends) / float64(t.totalRequests)
+		if failureRate > 0.5 {
+			status = "error"
+		} else if failureRate > 0.2 {
+			status = "degraded"
+		}
+	}
+
+	successRate := 0.0
+	if t.totalRequests > 0 {
+		successRate = float64(t.successfulSends) / float64(t.totalRequests)
+	}
+
+	return types.TransmitterHealth{
+		Status:           status,
+		LastTransmission: t.lastTransmitTime,
+		MessagesSent:     t.successfulSends,
+		ErrorsCount:      t.failedSends,
+		Performance: types.PerformanceStats{
+			AvgLatency:  t.avgResponseTime,
+			SuccessRate: successRate,
+			Throughput:  0, // TODO: Calculate throughput
+			LastUpdated: time.Now(),
+		},
+	}
 }
 
 // GetMetrics returns transmission metrics

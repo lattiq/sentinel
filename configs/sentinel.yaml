@@ -6,7 +6,7 @@ client:
 watchtower:
   endpoint: "https://api.lattiq.com"
   secret_key: "${SENTINEL_SECRET_KEY}"
-  client_id: "101"
+  client_id: "${SENTINEL_CLIENT_ID}"
   timeout: 30s
   compression: true
 
@@ -140,7 +140,7 @@ health:
     disk_mb: 1024
 
 logging:
-  level: "${SENTINEL_LOG_LEVEL:-info}"
+  level: "info"
   format: "json"
   file: "/var/log/sentinel/agent.log"
   max_size_mb: 100

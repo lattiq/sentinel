@@ -28,8 +28,8 @@ type SnapshotsCollector struct {
 	startTime time.Time
 
 	// Event distribution
-	eventsChan  chan sentinelTypes.Event
-	subscribers []chan sentinelTypes.Event
+	eventsChan  chan sentinelTypes.AuditEventData
+	subscribers []chan sentinelTypes.AuditEventData
 
 	// Health metrics
 	health          sentinelTypes.CollectorHealth
@@ -60,8 +60,8 @@ func NewSnapshotsCollector(cfg *config.RDSConfig, awsManager *awsClient.ClientMa
 		config:        cfg,
 		awsManager:    awsManager,
 		logger:        logger,
-		eventsChan:    make(chan sentinelTypes.Event, 1000),
-		subscribers:   make([]chan sentinelTypes.Event, 0),
+		eventsChan:    make(chan sentinelTypes.AuditEventData, 1000),
+		subscribers:   make([]chan sentinelTypes.AuditEventData, 0),
 		lastSnapshots: make(map[string]types.DBSnapshot),
 		health: sentinelTypes.CollectorHealth{
 			Status:      string(sentinelTypes.HealthStatusStopped),
@@ -124,7 +124,7 @@ func (c *SnapshotsCollector) Stop(ctx context.Context) error {
 }
 
 // Collect performs a single collection cycle (for manual triggering)
-func (c *SnapshotsCollector) Collect(ctx context.Context) ([]sentinelTypes.Event, error) {
+func (c *SnapshotsCollector) Collect(ctx context.Context) ([]sentinelTypes.AuditEventData, error) {
 	if !c.config.Enabled {
 		return nil, nil
 	}
@@ -179,11 +179,11 @@ func (c *SnapshotsCollector) Health() sentinelTypes.CollectorHealth {
 }
 
 // Subscribe returns a channel for real-time events
-func (c *SnapshotsCollector) Subscribe() <-chan sentinelTypes.Event {
+func (c *SnapshotsCollector) Subscribe() <-chan sentinelTypes.AuditEventData {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	eventChan := make(chan sentinelTypes.Event, 100)
+	eventChan := make(chan sentinelTypes.AuditEventData, 100)
 	c.subscribers = append(c.subscribers, eventChan)
 	return eventChan
 }
@@ -273,13 +273,13 @@ func (c *SnapshotsCollector) distributeEvents(ctx context.Context) {
 }
 
 // fetchSnapshotEvents retrieves and processes RDS snapshot events
-func (c *SnapshotsCollector) fetchSnapshotEvents(ctx context.Context) ([]sentinelTypes.Event, error) {
+func (c *SnapshotsCollector) fetchSnapshotEvents(ctx context.Context) ([]sentinelTypes.AuditEventData, error) {
 	rdsClient, err := c.awsManager.GetRDSClient()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get RDS client: %w", err)
 	}
 
-	var events []sentinelTypes.Event
+	var events []sentinelTypes.AuditEventData
 	var marker *string
 
 	for {
@@ -302,7 +302,7 @@ func (c *SnapshotsCollector) fetchSnapshotEvents(ctx context.Context) ([]sentine
 
 			// Check for changes and generate events
 			if event := c.processSnapshot(snapshot); event != nil {
-				events = append(events, *event)
+				events = append(events, event)
 			}
 		}
 
@@ -317,7 +317,7 @@ func (c *SnapshotsCollector) fetchSnapshotEvents(ctx context.Context) ([]sentine
 }
 
 // processSnapshot processes a single RDS snapshot and generates events for changes
-func (c *SnapshotsCollector) processSnapshot(snapshot types.DBSnapshot) *sentinelTypes.Event {
+func (c *SnapshotsCollector) processSnapshot(snapshot types.DBSnapshot) sentinelTypes.AuditEventData {
 	snapshotID := aws.ToString(snapshot.DBSnapshotIdentifier)
 
 	// Check if this is a new snapshot or has changes
@@ -340,9 +340,7 @@ func (c *SnapshotsCollector) processSnapshot(snapshot types.DBSnapshot) *sentine
 }
 
 // createSnapshotEvent creates an RDS snapshot event
-func (c *SnapshotsCollector) createSnapshotEvent(snapshot types.DBSnapshot, isNew bool) *sentinelTypes.Event {
-	now := time.Now()
-
+func (c *SnapshotsCollector) createSnapshotEvent(snapshot types.DBSnapshot, isNew bool) sentinelTypes.AuditEventData {
 	rdsEvent := sentinelTypes.RDSSnapshotEvent{
 		SnapshotID:       aws.ToString(snapshot.DBSnapshotIdentifier),
 		InstanceID:       aws.ToString(snapshot.DBInstanceIdentifier),
@@ -369,15 +367,8 @@ func (c *SnapshotsCollector) createSnapshotEvent(snapshot types.DBSnapshot, isNe
 		rdsEvent.KmsKeyId = aws.ToString(snapshot.KmsKeyId)
 	}
 
-	event := sentinelTypes.Event{
-		ID:          c.generateEventID(aws.ToString(snapshot.DBSnapshotIdentifier), now),
-		Timestamp:   now,
-		Type:        sentinelTypes.EventTypeRDSSnapshot,
-		Source:      "rds_snapshots_collector",
-		RDSSnapshot: &rdsEvent,
-	}
-
-	return &event
+	// Return RDSSnapshotEvent directly (implements AuditEventData)
+	return &rdsEvent
 }
 
 // containsInstance checks if an instance ID is in the configured instances list

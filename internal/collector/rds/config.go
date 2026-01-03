@@ -28,8 +28,8 @@ type ConfigCollector struct {
 	startTime time.Time
 
 	// Event distribution
-	eventsChan  chan sentinelTypes.Event
-	subscribers []chan sentinelTypes.Event
+	eventsChan  chan sentinelTypes.AuditEventData
+	subscribers []chan sentinelTypes.AuditEventData
 
 	// Health metrics
 	health          sentinelTypes.CollectorHealth
@@ -60,8 +60,8 @@ func NewConfigCollector(cfg *config.RDSConfig, awsManager *awsClient.ClientManag
 		config:      cfg,
 		awsManager:  awsManager,
 		logger:      logger,
-		eventsChan:  make(chan sentinelTypes.Event, 1000),
-		subscribers: make([]chan sentinelTypes.Event, 0),
+		eventsChan:  make(chan sentinelTypes.AuditEventData, 1000),
+		subscribers: make([]chan sentinelTypes.AuditEventData, 0),
 		lastConfigs: make(map[string]map[string]types.Parameter),
 		health: sentinelTypes.CollectorHealth{
 			Status:      string(sentinelTypes.HealthStatusStopped),
@@ -124,7 +124,7 @@ func (c *ConfigCollector) Stop(ctx context.Context) error {
 }
 
 // Collect performs a single collection cycle (for manual triggering)
-func (c *ConfigCollector) Collect(ctx context.Context) ([]sentinelTypes.Event, error) {
+func (c *ConfigCollector) Collect(ctx context.Context) ([]sentinelTypes.AuditEventData, error) {
 	if !c.config.Enabled {
 		return nil, nil
 	}
@@ -179,11 +179,11 @@ func (c *ConfigCollector) Health() sentinelTypes.CollectorHealth {
 }
 
 // Subscribe returns a channel for real-time events
-func (c *ConfigCollector) Subscribe() <-chan sentinelTypes.Event {
+func (c *ConfigCollector) Subscribe() <-chan sentinelTypes.AuditEventData {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	eventChan := make(chan sentinelTypes.Event, 100)
+	eventChan := make(chan sentinelTypes.AuditEventData, 100)
 	c.subscribers = append(c.subscribers, eventChan)
 	return eventChan
 }
@@ -273,13 +273,13 @@ func (c *ConfigCollector) distributeEvents(ctx context.Context) {
 }
 
 // fetchConfigEvents retrieves and processes RDS configuration events
-func (c *ConfigCollector) fetchConfigEvents(ctx context.Context) ([]sentinelTypes.Event, error) {
+func (c *ConfigCollector) fetchConfigEvents(ctx context.Context) ([]sentinelTypes.AuditEventData, error) {
 	rdsClient, err := c.awsManager.GetRDSClient()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get RDS client: %w", err)
 	}
 
-	var events []sentinelTypes.Event
+	var events []sentinelTypes.AuditEventData
 
 	// Get list of instances to monitor
 	instances, err := c.getInstancesToMonitor(ctx, rdsClient)
@@ -334,7 +334,7 @@ func (c *ConfigCollector) getInstancesToMonitor(ctx context.Context, rdsClient *
 }
 
 // monitorInstanceConfig monitors configuration for a specific instance
-func (c *ConfigCollector) monitorInstanceConfig(ctx context.Context, rdsClient *rds.Client, instance types.DBInstance) ([]sentinelTypes.Event, error) {
+func (c *ConfigCollector) monitorInstanceConfig(ctx context.Context, rdsClient *rds.Client, instance types.DBInstance) ([]sentinelTypes.AuditEventData, error) {
 	instanceID := aws.ToString(instance.DBInstanceIdentifier)
 
 	// Get current parameter group
@@ -391,7 +391,7 @@ func (c *ConfigCollector) getParameterGroupParameters(ctx context.Context, rdsCl
 }
 
 // detectConfigChanges detects configuration changes and generates events
-func (c *ConfigCollector) detectConfigChanges(instanceID, parameterGroupName string, currentParams map[string]types.Parameter) []sentinelTypes.Event {
+func (c *ConfigCollector) detectConfigChanges(instanceID, parameterGroupName string, currentParams map[string]types.Parameter) []sentinelTypes.AuditEventData {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -443,7 +443,7 @@ func (c *ConfigCollector) detectConfigChanges(instanceID, parameterGroupName str
 	// Generate initial configuration event if this is the first time
 	if !exists {
 		c.logger.WithField("instance", instanceID).Info("Generating initial RDS configuration event")
-		return []sentinelTypes.Event{c.createInitialConfigEvent(instanceID, parameterGroupName, configParams)}
+		return []sentinelTypes.AuditEventData{c.createInitialConfigEvent(instanceID, parameterGroupName, configParams)}
 	}
 
 	// Generate change event only if there are changes
@@ -451,14 +451,14 @@ func (c *ConfigCollector) detectConfigChanges(instanceID, parameterGroupName str
 		return nil
 	}
 
-	return []sentinelTypes.Event{c.createConfigEvent(instanceID, parameterGroupName, configParams, parameterChanges)}
+	return []sentinelTypes.AuditEventData{c.createConfigEvent(instanceID, parameterGroupName, configParams, parameterChanges)}
 }
 
 // createConfigEvent creates an RDS configuration event
-func (c *ConfigCollector) createConfigEvent(instanceID, parameterGroupName string, parameters []sentinelTypes.ConfigParameter, changes []sentinelTypes.ParameterChange) sentinelTypes.Event {
+func (c *ConfigCollector) createConfigEvent(instanceID, parameterGroupName string, parameters []sentinelTypes.ConfigParameter, changes []sentinelTypes.ParameterChange) sentinelTypes.AuditEventData {
 	now := time.Now()
 
-	rdsEvent := sentinelTypes.RDSConfigEvent{
+	rdsEvent := &sentinelTypes.RDSConfigEvent{
 		InstanceID:       instanceID,
 		ParameterGroup:   parameterGroupName,
 		Parameters:       parameters,
@@ -467,22 +467,15 @@ func (c *ConfigCollector) createConfigEvent(instanceID, parameterGroupName strin
 		ApplyMethod:      "pending-reboot", // Most parameter changes require restart
 	}
 
-	event := sentinelTypes.Event{
-		ID:        c.generateEventID(instanceID, now),
-		Timestamp: now,
-		Type:      sentinelTypes.EventTypeRDSConfig,
-		Source:    "rds_config_collector",
-		RDSConfig: &rdsEvent,
-	}
-
-	return event
+	// Return RDSConfigEvent directly (implements AuditEventData)
+	return rdsEvent
 }
 
 // createInitialConfigEvent creates an initial RDS configuration event (baseline)
-func (c *ConfigCollector) createInitialConfigEvent(instanceID, parameterGroupName string, parameters []sentinelTypes.ConfigParameter) sentinelTypes.Event {
+func (c *ConfigCollector) createInitialConfigEvent(instanceID, parameterGroupName string, parameters []sentinelTypes.ConfigParameter) sentinelTypes.AuditEventData {
 	now := time.Now()
 
-	rdsEvent := sentinelTypes.RDSConfigEvent{
+	rdsEvent := &sentinelTypes.RDSConfigEvent{
 		InstanceID:       instanceID,
 		ParameterGroup:   parameterGroupName,
 		Parameters:       parameters,
@@ -491,15 +484,8 @@ func (c *ConfigCollector) createInitialConfigEvent(instanceID, parameterGroupNam
 		ApplyMethod:      "initial-baseline", // Indicates this is the initial configuration
 	}
 
-	event := sentinelTypes.Event{
-		ID:        c.generateEventID(instanceID, now),
-		Timestamp: now,
-		Type:      sentinelTypes.EventTypeRDSConfig,
-		Source:    "rds_config_collector",
-		RDSConfig: &rdsEvent,
-	}
-
-	return event
+	// Return RDSConfigEvent directly (implements AuditEventData)
+	return rdsEvent
 }
 
 // isReplicationParameter checks if a parameter is related to replication

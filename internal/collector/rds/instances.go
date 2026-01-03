@@ -28,8 +28,8 @@ type InstancesCollector struct {
 	startTime time.Time
 
 	// Event distribution
-	eventsChan  chan sentinelTypes.Event
-	subscribers []chan sentinelTypes.Event
+	eventsChan  chan sentinelTypes.AuditEventData
+	subscribers []chan sentinelTypes.AuditEventData
 
 	// Health metrics
 	health          sentinelTypes.CollectorHealth
@@ -60,8 +60,8 @@ func NewInstancesCollector(cfg *config.RDSConfig, awsManager *awsClient.ClientMa
 		config:        cfg,
 		awsManager:    awsManager,
 		logger:        logger,
-		eventsChan:    make(chan sentinelTypes.Event, 1000),
-		subscribers:   make([]chan sentinelTypes.Event, 0),
+		eventsChan:    make(chan sentinelTypes.AuditEventData, 1000),
+		subscribers:   make([]chan sentinelTypes.AuditEventData, 0),
 		lastInstances: make(map[string]types.DBInstance),
 		health: sentinelTypes.CollectorHealth{
 			Status:      string(sentinelTypes.HealthStatusStopped),
@@ -124,7 +124,7 @@ func (c *InstancesCollector) Stop(ctx context.Context) error {
 }
 
 // Collect performs a single collection cycle (for manual triggering)
-func (c *InstancesCollector) Collect(ctx context.Context) ([]sentinelTypes.Event, error) {
+func (c *InstancesCollector) Collect(ctx context.Context) ([]sentinelTypes.AuditEventData, error) {
 	if !c.config.Enabled {
 		return nil, nil
 	}
@@ -179,11 +179,11 @@ func (c *InstancesCollector) Health() sentinelTypes.CollectorHealth {
 }
 
 // Subscribe returns a channel for real-time events
-func (c *InstancesCollector) Subscribe() <-chan sentinelTypes.Event {
+func (c *InstancesCollector) Subscribe() <-chan sentinelTypes.AuditEventData {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	eventChan := make(chan sentinelTypes.Event, 100)
+	eventChan := make(chan sentinelTypes.AuditEventData, 100)
 	c.subscribers = append(c.subscribers, eventChan)
 	return eventChan
 }
@@ -273,13 +273,13 @@ func (c *InstancesCollector) distributeEvents(ctx context.Context) {
 }
 
 // fetchInstanceEvents retrieves and processes RDS instance events
-func (c *InstancesCollector) fetchInstanceEvents(ctx context.Context) ([]sentinelTypes.Event, error) {
+func (c *InstancesCollector) fetchInstanceEvents(ctx context.Context) ([]sentinelTypes.AuditEventData, error) {
 	rdsClient, err := c.awsManager.GetRDSClient()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get RDS client: %w", err)
 	}
 
-	var events []sentinelTypes.Event
+	var events []sentinelTypes.AuditEventData
 	var marker *string
 
 	for {
@@ -302,7 +302,7 @@ func (c *InstancesCollector) fetchInstanceEvents(ctx context.Context) ([]sentine
 
 			// Check for changes and generate events
 			if event := c.processInstance(instance); event != nil {
-				events = append(events, *event)
+				events = append(events, event)
 			}
 		}
 
@@ -317,7 +317,7 @@ func (c *InstancesCollector) fetchInstanceEvents(ctx context.Context) ([]sentine
 }
 
 // processInstance processes a single RDS instance and generates events for changes
-func (c *InstancesCollector) processInstance(instance types.DBInstance) *sentinelTypes.Event {
+func (c *InstancesCollector) processInstance(instance types.DBInstance) sentinelTypes.AuditEventData {
 	instanceID := aws.ToString(instance.DBInstanceIdentifier)
 
 	// Check if this is a new instance or has changes
@@ -388,10 +388,8 @@ func (c *InstancesCollector) hasReplicaChanges(last, current types.DBInstance) b
 }
 
 // createInstanceEvent creates an RDS instance event
-func (c *InstancesCollector) createInstanceEvent(instance types.DBInstance) *sentinelTypes.Event {
-	now := time.Now()
-
-	rdsEvent := sentinelTypes.RDSInstanceEvent{
+func (c *InstancesCollector) createInstanceEvent(instance types.DBInstance) sentinelTypes.AuditEventData {
+	rdsEvent := &sentinelTypes.RDSInstanceEvent{
 		InstanceID:            aws.ToString(instance.DBInstanceIdentifier),
 		Status:                aws.ToString(instance.DBInstanceStatus),
 		Engine:                aws.ToString(instance.Engine),
@@ -432,15 +430,8 @@ func (c *InstancesCollector) createInstanceEvent(instance types.DBInstance) *sen
 		rdsEvent.PreferredMaintenanceWindow = aws.ToString(instance.PreferredMaintenanceWindow)
 	}
 
-	event := sentinelTypes.Event{
-		ID:          c.generateEventID(aws.ToString(instance.DBInstanceIdentifier), now),
-		Timestamp:   now,
-		Type:        sentinelTypes.EventTypeRDSInstance,
-		Source:      "rds_instances_collector",
-		RDSInstance: &rdsEvent,
-	}
-
-	return &event
+	// Return RDSInstanceEvent directly (implements AuditEventData)
+	return rdsEvent
 }
 
 // containsInstance checks if an instance ID is in the configured instances list

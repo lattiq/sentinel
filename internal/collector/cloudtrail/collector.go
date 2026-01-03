@@ -92,8 +92,8 @@ type Collector struct {
 	startTime time.Time
 
 	// Event distribution
-	eventsChan  chan sentinelTypes.Event
-	subscribers []chan sentinelTypes.Event
+	eventsChan  chan sentinelTypes.AuditEventData
+	subscribers []chan sentinelTypes.AuditEventData
 
 	// Health metrics
 	health          sentinelTypes.CollectorHealth
@@ -124,8 +124,8 @@ func NewCollector(cfg *config.CloudTrailConfig, awsManager *awsClient.ClientMana
 		config:        cfg,
 		awsManager:    awsManager,
 		logger:        logger,
-		eventsChan:    make(chan sentinelTypes.Event, 1000),
-		subscribers:   make([]chan sentinelTypes.Event, 0),
+		eventsChan:    make(chan sentinelTypes.AuditEventData, 1000),
+		subscribers:   make([]chan sentinelTypes.AuditEventData, 0),
 		lastProcessed: time.Now().Add(-cfg.LookbackTime),
 		health: sentinelTypes.CollectorHealth{
 			Status:      string(sentinelTypes.HealthStatusStopped),
@@ -188,7 +188,7 @@ func (c *Collector) Stop(ctx context.Context) error {
 }
 
 // Collect performs a single collection cycle (for manual triggering)
-func (c *Collector) Collect(ctx context.Context) ([]sentinelTypes.Event, error) {
+func (c *Collector) Collect(ctx context.Context) ([]sentinelTypes.AuditEventData, error) {
 	if !c.config.Enabled {
 		return nil, nil
 	}
@@ -243,11 +243,11 @@ func (c *Collector) Health() sentinelTypes.CollectorHealth {
 }
 
 // Subscribe returns a channel for real-time events
-func (c *Collector) Subscribe() <-chan sentinelTypes.Event {
+func (c *Collector) Subscribe() <-chan sentinelTypes.AuditEventData {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	eventChan := make(chan sentinelTypes.Event, 100)
+	eventChan := make(chan sentinelTypes.AuditEventData, 100)
 	c.subscribers = append(c.subscribers, eventChan)
 	return eventChan
 }
@@ -337,7 +337,7 @@ func (c *Collector) distributeEvents(ctx context.Context) {
 }
 
 // fetchCloudTrailEvents retrieves and processes CloudTrail events
-func (c *Collector) fetchCloudTrailEvents(ctx context.Context) ([]sentinelTypes.Event, error) {
+func (c *Collector) fetchCloudTrailEvents(ctx context.Context) ([]sentinelTypes.AuditEventData, error) {
 	s3Client := c.awsManager.S3()
 
 	// Calculate the time window based on LookbackTime
@@ -359,7 +359,7 @@ func (c *Collector) fetchCloudTrailEvents(ctx context.Context) ([]sentinelTypes.
 		Prefix: aws.String(c.config.S3Prefix),
 	}
 
-	var events []sentinelTypes.Event
+	var events []sentinelTypes.AuditEventData
 	var objectsProcessed int
 	var skippedOld int
 	var skippedFuture int
@@ -438,7 +438,7 @@ func (c *Collector) fetchCloudTrailEvents(ctx context.Context) ([]sentinelTypes.
 }
 
 // processCloudTrailLogFile downloads and processes a single CloudTrail log file
-func (c *Collector) processCloudTrailLogFile(ctx context.Context, objectKey string) ([]sentinelTypes.Event, error) {
+func (c *Collector) processCloudTrailLogFile(ctx context.Context, objectKey string) ([]sentinelTypes.AuditEventData, error) {
 	// Download the log file from S3
 	logData, err := c.downloadAndDecompressLogFile(ctx, objectKey)
 	if err != nil {
@@ -451,7 +451,7 @@ func (c *Collector) processCloudTrailLogFile(ctx context.Context, objectKey stri
 		return nil, fmt.Errorf("failed to parse CloudTrail log %s: %w", objectKey, err)
 	}
 
-	var events []sentinelTypes.Event
+	var events []sentinelTypes.AuditEventData
 	var filteredEvents int
 
 	// Process each record in the log file
@@ -529,7 +529,7 @@ func (c *Collector) shouldProcessEvent(eventName string) bool {
 }
 
 // convertCloudTrailRecord converts a CloudTrail record to a Sentinel event
-func (c *Collector) convertCloudTrailRecord(record CloudTrailRecord, sourceObject string) sentinelTypes.Event {
+func (c *Collector) convertCloudTrailRecord(record CloudTrailRecord, sourceObject string) sentinelTypes.AuditEventData {
 	// Convert user identity
 	userIdentity := sentinelTypes.UserIdentity{
 		Type:        record.UserIdentity.Type,
@@ -557,7 +557,7 @@ func (c *Collector) convertCloudTrailRecord(record CloudTrailRecord, sourceObjec
 	// Extract resource name from request parameters
 	resourceName := c.extractResourceName(record.RequestParameters, record.EventName)
 
-	cloudTrailEvent := sentinelTypes.CloudTrailEvent{
+	cloudTrailEvent := &sentinelTypes.CloudTrailEvent{
 		EventID:          record.EventID,
 		EventName:        record.EventName,
 		EventTime:        record.EventTime.Unix(),
@@ -575,15 +575,8 @@ func (c *Collector) convertCloudTrailRecord(record CloudTrailRecord, sourceObjec
 		UserIdentity:     userIdentity,
 	}
 
-	event := sentinelTypes.Event{
-		ID:         record.EventID,
-		Type:       sentinelTypes.EventTypeCloudTrail,
-		Timestamp:  record.EventTime,
-		Source:     "cloudtrail_collector",
-		CloudTrail: &cloudTrailEvent,
-	}
-
-	return event
+	// Return CloudTrailEvent directly (implements AuditEventData)
+	return cloudTrailEvent
 }
 
 // extractResourceName extracts the primary resource name from request parameters

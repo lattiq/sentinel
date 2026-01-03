@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/sirupsen/logrus"
 
 	awsClient "github.com/lattiq/sentinel/internal/aws"
@@ -23,16 +24,17 @@ import (
 
 // Agent represents the main Sentinel monitoring agent
 type Agent struct {
-	config      *config.Config
-	logger      *logrus.Entry
-	awsClient   *awsClient.ClientManager
-	collectors  []types.Collector
-	processor   *processor.EventProcessor
-	transmitter *transmitter.HTTPTransmitter
+	config          *config.Config
+	logger          *logrus.Entry
+	awsClient       *awsClient.ClientManager
+	collectors      []types.Collector
+	processor       *processor.EventProcessor
+	transmitter     *transmitter.HTTPTransmitter
+	agentInstanceID string
 
-	// Event pipeline
-	eventChan     chan types.Event
-	processedChan chan []types.MonitoringMessage
+	// Event pipeline (CloudEvents-based)
+	eventChan     chan types.AuditEventData
+	processedChan chan []cloudevents.Event
 
 	// Control
 	ctx        context.Context
@@ -58,6 +60,10 @@ func New(cfg *config.Config) (*Agent, error) {
 
 	logger := logrus.WithField("component", "agent")
 
+	// Generate agent instance ID (hostname-based)
+	hostname := fmt.Sprintf("sentinel-%d", time.Now().Unix())
+	agentInstanceID := fmt.Sprintf("%s-%s", hostname, cfg.Client.ID)
+
 	// Create AWS client manager
 	awsClient, err := awsClient.NewClientManager(cfg)
 	if err != nil {
@@ -80,16 +86,17 @@ func New(cfg *config.Config) (*Agent, error) {
 	}
 
 	agent := &Agent{
-		config:        cfg,
-		logger:        logger,
-		awsClient:     awsClient,
-		processor:     eventProcessor,
-		transmitter:   httpTransmitter,
-		eventChan:     make(chan types.Event, 1000),
-		processedChan: make(chan []types.MonitoringMessage, 100),
-		ctx:           ctx,
-		cancel:        cancel,
-		healthData:    types.HealthData{},
+		config:          cfg,
+		logger:          logger,
+		awsClient:       awsClient,
+		processor:       eventProcessor,
+		transmitter:     httpTransmitter,
+		agentInstanceID: agentInstanceID,
+		eventChan:       make(chan types.AuditEventData, 1000),
+		processedChan:   make(chan []cloudevents.Event, 100),
+		ctx:             ctx,
+		cancel:          cancel,
+		healthData:      types.HealthData{},
 	}
 
 	// Initialize collectors
@@ -131,11 +138,11 @@ func (a *Agent) Start() error {
 	return nil
 }
 
-// runEventProcessor processes events from collectors
+// runEventProcessor processes audit events from collectors and converts to CloudEvents
 func (a *Agent) runEventProcessor() {
 	defer a.wg.Done()
 
-	batch := make([]types.Event, 0, a.config.Batch.MaxSize)
+	batch := make([]types.AuditEventData, 0, a.config.Batch.MaxSize)
 	batchTimer := time.NewTimer(a.config.Batch.MaxAge)
 	defer batchTimer.Stop()
 
@@ -170,29 +177,29 @@ func (a *Agent) runEventProcessor() {
 	}
 }
 
-// processBatch processes a batch of events
-func (a *Agent) processBatch(events []types.Event) {
+// processBatch converts audit events to CloudEvents
+func (a *Agent) processBatch(events []types.AuditEventData) {
 	if len(events) == 0 {
 		return
 	}
 
-	messages, err := a.processor.Process(a.ctx, events)
+	cloudEvents, err := a.processor.ProcessEvents(a.ctx, events)
 	if err != nil {
-		a.logger.WithError(err).Error("Failed to process event batch")
+		a.logger.WithError(err).Error("Failed to process audit events to CloudEvents")
 		return
 	}
 
-	if len(messages) > 0 {
+	if len(cloudEvents) > 0 {
 		select {
-		case a.processedChan <- messages:
-			a.logger.WithField("message_count", len(messages)).Debug("Processed messages queued for transmission")
+		case a.processedChan <- cloudEvents:
+			a.logger.WithField("cloudevent_count", len(cloudEvents)).Debug("CloudEvents queued for transmission")
 		default:
-			a.logger.Warn("Processed message channel full, dropping messages")
+			a.logger.Warn("Processed CloudEvent channel full, dropping events")
 		}
 	}
 }
 
-// runTransmissionPipeline handles transmission of processed messages
+// runTransmissionPipeline handles transmission of CloudEvent batches
 func (a *Agent) runTransmissionPipeline() {
 	defer a.wg.Done()
 
@@ -202,12 +209,20 @@ func (a *Agent) runTransmissionPipeline() {
 			a.logger.Info("Transmission pipeline stopping")
 			return
 
-		case messages := <-a.processedChan:
-			if err := a.transmitter.Send(a.ctx, messages); err != nil {
-				fmt.Println("Error transmitting messages:", err.Error())
-				a.logger.WithError(err).WithField("message_count", len(messages)).Error("Failed to transmit messages")
+		case cloudEvents := <-a.processedChan:
+			// Send CloudEvent batch
+			batchID, err := a.transmitter.SendBatch(a.ctx, cloudEvents)
+			if err != nil {
+				fmt.Println("Error transmitting CloudEvent batch:", err.Error())
+				a.logger.WithError(err).WithFields(logrus.Fields{
+					"batch_id":    batchID,
+					"event_count": len(cloudEvents),
+				}).Error("Failed to transmit CloudEvent batch")
 			} else {
-				a.logger.WithField("message_count", len(messages)).Debug("Messages transmitted successfully")
+				a.logger.WithFields(logrus.Fields{
+					"batch_id":    batchID,
+					"event_count": len(cloudEvents),
+				}).Debug("CloudEvent batch transmitted successfully")
 			}
 		}
 	}
@@ -231,25 +246,19 @@ func (a *Agent) runHealthMonitor() {
 			a.updateHealthData()
 
 			// Create health event
-			healthEvent := types.Event{
-				ID:        fmt.Sprintf("health-%d", time.Now().Unix()),
-				Type:      types.EventTypeAgentHealth,
-				Timestamp: time.Now(),
-				Source:    "agent_health",
-				AgentHealth: &types.AgentHealthEvent{
-					AgentVersion:    version.Version(),
-					Status:          "healthy",
-					UptimeSeconds:   int64(time.Since(time.Now()).Seconds()),
-					CollectorStates: a.getCollectorStates(),
-					SystemMetrics:   a.getSystemMetrics(),
-					ErrorCount:      a.healthData.ErrorCount,
-					Timestamp:       time.Now().Unix(),
-				},
+			healthEventData := &types.AgentHealthEvent{
+				AgentVersion:    version.Version(),
+				Status:          "healthy",
+				UptimeSeconds:   int64(time.Since(a.healthData.UptimeStart).Seconds()),
+				CollectorStates: a.getCollectorStates(),
+				SystemMetrics:   a.getSystemMetrics(),
+				ErrorCount:      a.healthData.ErrorCount,
+				Timestamp:       time.Now().Unix(),
 			}
 
-			// Send health event through normal pipeline
+			// Send health event through normal pipeline (implements AuditEventData)
 			select {
-			case a.eventChan <- healthEvent:
+			case a.eventChan <- healthEventData:
 			default:
 				a.logger.Warn("Event channel full, dropping health event")
 			}
@@ -448,31 +457,25 @@ func (a *Agent) PushConfiguration() error {
 	}
 
 	// Create config event
-	configEvent := types.Event{
-		ID:        fmt.Sprintf("config-%s-%d", a.config.Client.ID, time.Now().Unix()),
-		Type:      types.EventTypeConfig,
-		Timestamp: time.Now(),
-		Source:    "agent_config",
-		Config: &types.ConfigEvent{
-			ClientID:        a.config.Client.ID,
-			ClientName:      a.config.Client.Name,
-			Environment:     a.config.Client.Environment,
-			ConfigVersion:   a.getConfigVersion(),
-			ConfigHash:      currentHash,
-			PreviousHash:    a.configHash,
-			ChangedSections: changedSections,
-			Configuration:   a.config,
-			Timestamp:       time.Now().Unix(),
-			Metadata: map[string]interface{}{
-				"pushed_at":     time.Now().Format(time.RFC3339),
-				"agent_version": version.Version(),
-			},
+	configEventData := &types.ConfigEvent{
+		ClientID:        a.config.Client.ID,
+		ClientName:      a.config.Client.Name,
+		Environment:     a.config.Client.Environment,
+		ConfigVersion:   a.getConfigVersion(),
+		ConfigHash:      currentHash,
+		PreviousHash:    a.configHash,
+		ChangedSections: changedSections,
+		Configuration:   a.config,
+		Timestamp:       time.Now().Unix(),
+		Metadata: map[string]interface{}{
+			"pushed_at":     time.Now().Format(time.RFC3339),
+			"agent_version": version.Version(),
 		},
 	}
 
-	// Send config event through normal pipeline
+	// Send config event through normal pipeline (implements AuditEventData)
 	select {
-	case a.eventChan <- configEvent:
+	case a.eventChan <- configEventData:
 		a.logger.WithFields(logrus.Fields{
 			"config_hash":      currentHash,
 			"changed_sections": changedSections,
